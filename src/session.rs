@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -15,9 +16,12 @@ use crate::bridge::{AccordanceBridge, SessionHandle};
 use crate::protocol::{FRAMING_NS, ensure_jabber_client_ns};
 
 const STREAMS_NS: &str = "http://etherx.jabber.org/streams";
+const STREAMS_ERR_NS: &str = "urn:ietf:params:xml:ns:xmpp-streams";
 const SASL_NS: &str = "urn:ietf:params:xml:ns:xmpp-sasl";
+const AUTH_IQ_NS: &str = "urn:xmpp:auth:0";
 const BIND_NS: &str = "urn:ietf:params:xml:ns:xmpp-bind";
 const SESSION_NS: &str = "urn:ietf:params:xml:ns:xmpp-session";
+const AUTH_IQ_TIMEOUT: Duration = Duration::from_secs(5);
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -59,9 +63,20 @@ impl AuthMode {
 enum State {
     Initial,
     PreAuth,
-    Authenticated { local: String },
-    PostAuthOpen { local: String },
-    Bound { bare: String, full: String },
+    SaslChallenge {
+        sid: String,
+    },
+    Authenticated {
+        local: String,
+    },
+    PostAuthOpen {
+        local: String,
+    },
+    Bound {
+        bare: String,
+        full: String,
+        sent_unavailable: bool,
+    },
     Closed,
 }
 
@@ -76,6 +91,7 @@ struct SessionCore {
     auth_mode: AuthMode,
     bridge: Arc<AccordanceBridge>,
     handle: SessionHandle,
+    sid: String,
     state: State,
 }
 
@@ -100,6 +116,7 @@ impl XmppSession {
                 auth_mode,
                 bridge,
                 handle,
+                sid: String::new(),
                 state: State::Initial,
             },
         }
@@ -126,6 +143,12 @@ impl XmppSession {
         let mut doc = match Document::parse_xml(&self.strings, text.as_bytes()) {
             Ok(d) => d,
             Err(_) => {
+                out.replies.push(
+                    format!(
+                        r#"<stream:error xmlns:stream="{STREAMS_NS}"><not-well-formed xmlns="{STREAMS_ERR_NS}"/></stream:error>"#
+                    )
+                    .into_bytes(),
+                );
                 out.replies.push(close_xml().into_bytes());
                 out.close = true;
                 self.core.unbind_if_bound();
@@ -155,7 +178,12 @@ impl XmppSession {
             return out;
         }
         if local == "auth" && uri == SASL_NS {
-            self.core.handle_auth(&doc, root, &mut out);
+            self.core.handle_auth(&self.strings, &doc, root, &mut out);
+            return out;
+        }
+        if local == "response" && uri == SASL_NS {
+            self.core
+                .handle_sasl_response(&self.strings, &doc, root, &mut out);
             return out;
         }
 
@@ -174,7 +202,20 @@ impl XmppSession {
 
 impl SessionCore {
     fn unbind_if_bound(&mut self) {
-        if let State::Bound { bare, full } = &self.state {
+        if let State::Bound {
+            bare,
+            full,
+            sent_unavailable,
+        } = &self.state
+        {
+            if !sent_unavailable {
+                // RFC 6121 §4.6 / accordance PROTOCOL.md §7: leave `to` omitted on broadcast presence.
+                let unavail = format!(
+                    r#"<presence xmlns="jabber:client" type="unavailable" from="{}"/>"#,
+                    xml_escape(full)
+                );
+                let _ = self.bridge.send_stanza(unavail.as_bytes());
+            }
             self.bridge.unbind_session(full, bare);
             self.state = State::Closed;
         }
@@ -182,6 +223,7 @@ impl SessionCore {
 
     fn handle_open(&mut self, out: &mut SessionOutput) {
         let sid = unique_tag("s");
+        self.sid = sid.clone();
         out.replies.push(
             format!(
                 r#"<open xmlns="{FRAMING_NS}" id="{sid}" from="{}" version="1.0" xml:lang="en"/>"#,
@@ -191,13 +233,15 @@ impl SessionCore {
         );
 
         match self.state.clone() {
-            State::Initial | State::PreAuth => {
+            State::Initial | State::PreAuth | State::SaslChallenge { .. } => {
                 let mechs = match self.auth_mode {
                     AuthMode::Anonymous => "<mechanism>ANONYMOUS</mechanism>",
                     AuthMode::Permissive => {
                         "<mechanism>PLAIN</mechanism><mechanism>ANONYMOUS</mechanism>"
                     }
-                    AuthMode::Iq { .. } => "<mechanism>PLAIN</mechanism>",
+                    AuthMode::Iq { .. } => {
+                        "<mechanism>SCRAM-SHA-256</mechanism><mechanism>PLAIN</mechanism>"
+                    }
                 };
                 out.replies.push(
                     format!(
@@ -220,7 +264,13 @@ impl SessionCore {
         }
     }
 
-    fn handle_auth(&mut self, doc: &Document<'_>, root: NodeId, out: &mut SessionOutput) {
+    fn handle_auth(
+        &mut self,
+        strings: &GlobalStrings,
+        doc: &Document<'_>,
+        root: NodeId,
+        out: &mut SessionOutput,
+    ) {
         if !matches!(self.state, State::PreAuth) {
             out.replies.push(
                 format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
@@ -232,24 +282,202 @@ impl SessionCore {
             .unwrap_or("")
             .to_ascii_uppercase();
         let body = doc.content(root);
+        let body = body.trim();
 
-        let auth_result: Option<String> = match (mech.as_str(), &self.auth_mode) {
-            ("ANONYMOUS", AuthMode::Permissive | AuthMode::Anonymous) => Some(unique_tag("anon")),
-            ("PLAIN", AuthMode::Permissive) => parse_sasl_plain_local(body.trim()),
-            ("PLAIN", AuthMode::Iq { .. }) => {
-                // Auth microservice IQ delegation placeholder: reject until wired.
-                None
-            }
-            _ => None,
-        };
-
-        match auth_result {
-            Some(local) => {
+        match (mech.as_str(), self.auth_mode.clone()) {
+            ("ANONYMOUS", AuthMode::Permissive | AuthMode::Anonymous) => {
+                let local = unique_tag("anon");
                 self.state = State::Authenticated { local };
                 out.replies
                     .push(format!(r#"<success xmlns="{SASL_NS}"/>"#).into_bytes());
             }
-            None => {
+            ("PLAIN", AuthMode::Permissive) => match parse_sasl_plain_local(body) {
+                Some(local) => {
+                    self.state = State::Authenticated { local };
+                    out.replies
+                        .push(format!(r#"<success xmlns="{SASL_NS}"/>"#).into_bytes());
+                }
+                None => {
+                    out.replies.push(
+                        format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#)
+                            .into_bytes(),
+                    );
+                }
+            },
+            ("PLAIN" | "SCRAM-SHA-256", AuthMode::Iq { auth_jid }) => {
+                self.relay_sasl_iq(strings, &auth_jid, "auth", Some(&mech), body, out);
+            }
+            _ => {
+                out.replies.push(
+                    format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#)
+                        .into_bytes(),
+                );
+            }
+        }
+    }
+
+    fn handle_sasl_response(
+        &mut self,
+        strings: &GlobalStrings,
+        doc: &Document<'_>,
+        root: NodeId,
+        out: &mut SessionOutput,
+    ) {
+        let State::SaslChallenge { sid } = self.state.clone() else {
+            out.replies.push(
+                format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
+            );
+            return;
+        };
+        let AuthMode::Iq { auth_jid } = self.auth_mode.clone() else {
+            self.state = State::PreAuth;
+            out.replies.push(
+                format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
+            );
+            return;
+        };
+        let body = doc.content(root);
+        self.sid = sid;
+        self.relay_sasl_iq(strings, &auth_jid, "response", None, body.trim(), out);
+    }
+
+    fn relay_sasl_iq(
+        &mut self,
+        strings: &GlobalStrings,
+        auth_jid: &str,
+        tag: &str,
+        mechanism: Option<&str>,
+        body: &str,
+        out: &mut SessionOutput,
+    ) {
+        let sid = if self.sid.is_empty() {
+            let s = unique_tag("s");
+            self.sid = s.clone();
+            s
+        } else {
+            self.sid.clone()
+        };
+        let iq_id = unique_tag("sasl");
+        let mech_attr = mechanism
+            .map(|m| format!(r#" mechanism="{}""#, xml_escape(m)))
+            .unwrap_or_default();
+        let req_xml = format!(
+            r#"<iq xmlns="jabber:client" type="get" to="{}" from="{}" id="{}"><{tag} xmlns="{AUTH_IQ_NS}"{mech_attr} sid="{}">{}</{tag}></iq>"#,
+            xml_escape(auth_jid),
+            xml_escape(&self.domain),
+            xml_escape(&iq_id),
+            xml_escape(&sid),
+            xml_escape(body),
+        );
+
+        let reply_bytes =
+            match self
+                .bridge
+                .send_internal_iq(&iq_id, req_xml.as_bytes(), AUTH_IQ_TIMEOUT)
+            {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    self.state = State::PreAuth;
+                    out.replies.push(
+                        format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#)
+                            .into_bytes(),
+                    );
+                    return;
+                }
+            };
+
+        let Ok(reply_doc) = Document::parse_xml(strings, &reply_bytes) else {
+            self.state = State::PreAuth;
+            out.replies.push(
+                format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
+            );
+            return;
+        };
+        let Some(rroot) = reply_doc.root() else {
+            self.state = State::PreAuth;
+            out.replies.push(
+                format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
+            );
+            return;
+        };
+        if reply_doc.attribute_str(rroot, "type") != Some("result") {
+            self.state = State::PreAuth;
+            out.replies.push(
+                format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
+            );
+            return;
+        }
+        let Some(child) = reply_doc.first_element_child(rroot) else {
+            self.state = State::PreAuth;
+            out.replies.push(
+                format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
+            );
+            return;
+        };
+        let Some(cname) = reply_doc.name(child) else {
+            self.state = State::PreAuth;
+            out.replies.push(
+                format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
+            );
+            return;
+        };
+        if cname.uri() != AUTH_IQ_NS {
+            self.state = State::PreAuth;
+            out.replies.push(
+                format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
+            );
+            return;
+        }
+
+        let payload_text = reply_doc.content(child);
+        let payload_text = payload_text.trim();
+        match cname.local_name() {
+            "challenge" => {
+                let next_sid = reply_doc
+                    .attribute_str(child, "sid")
+                    .map(str::to_owned)
+                    .unwrap_or(sid);
+                self.state = State::SaslChallenge { sid: next_sid };
+                out.replies.push(
+                    format!(
+                        r#"<challenge xmlns="{SASL_NS}">{}</challenge>"#,
+                        xml_escape(payload_text)
+                    )
+                    .into_bytes(),
+                );
+            }
+            "success" => {
+                let jid_raw = reply_doc.attribute_str(child, "jid").unwrap_or("");
+                let local = jid_raw
+                    .split_once('@')
+                    .map(|(l, _)| l)
+                    .unwrap_or(jid_raw)
+                    .trim()
+                    .to_lowercase();
+                if local.is_empty() {
+                    self.state = State::PreAuth;
+                    out.replies.push(
+                        format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#)
+                            .into_bytes(),
+                    );
+                    return;
+                }
+                self.state = State::Authenticated { local };
+                if payload_text.is_empty() {
+                    out.replies
+                        .push(format!(r#"<success xmlns="{SASL_NS}"/>"#).into_bytes());
+                } else {
+                    out.replies.push(
+                        format!(
+                            r#"<success xmlns="{SASL_NS}">{}</success>"#,
+                            xml_escape(payload_text)
+                        )
+                        .into_bytes(),
+                    );
+                }
+            }
+            _ => {
+                self.state = State::PreAuth;
                 out.replies.push(
                     format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#)
                         .into_bytes(),
@@ -293,6 +521,7 @@ impl SessionCore {
                         self.state = State::Bound {
                             bare,
                             full: full.clone(),
+                            sent_unavailable: false,
                         };
                         out.replies.push(
                             format!(
@@ -319,7 +548,7 @@ impl SessionCore {
             return;
         }
 
-        let State::Bound { bare, full } = self.state.clone() else {
+        let State::Bound { bare, full, .. } = self.state.clone() else {
             return;
         };
 
@@ -350,6 +579,16 @@ impl SessionCore {
         //    - <presence/> (and broadcast <message/>): leave `to` omitted (RFC 6121 §4.6).
         if kind == "iq" && doc.attribute_str(root, "to").is_none() {
             let _ = doc.set_attribute(root, "to", &bare);
+        }
+
+        if kind == "presence"
+            && doc.attribute_str(root, "type") == Some("unavailable")
+            && doc.attribute_str(root, "to").is_none()
+            && let State::Bound {
+                sent_unavailable, ..
+            } = &mut self.state
+        {
+            *sent_unavailable = true;
         }
 
         if let Ok(xml) = doc.to_xml() {

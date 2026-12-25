@@ -229,6 +229,7 @@ pub unsafe extern "C" fn mod_xmpp_handle_request(
     };
 
     let bridge = get_or_connect(socket_path, domain.clone(), enc);
+    let wake_handle = handle.clone();
     let mut session = XmppSession::new(domain, auth, bridge, handle);
     let mut decoder = WsDecoder::default();
     let mut read_buf = vec![0u8; READ_BUF_SIZE];
@@ -300,6 +301,16 @@ pub unsafe extern "C" fn mod_xmpp_handle_request(
 
         // 2. Drain wakeup pipe and flush any stanzas queued by the accordance reader thread.
         drain_pipe(wake_r);
+        if wake_handle.is_overflowed() {
+            ap_log(
+                server,
+                APLOG_ERR,
+                "closing slow WebSocket client due to inbound queue overflow",
+            );
+            let _ = write_frame(&encode_close_frame(1008));
+            had_error = true;
+            break 'session;
+        }
         loop {
             let next_msg = inbound_queue
                 .lock()
