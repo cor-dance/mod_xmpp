@@ -27,11 +27,11 @@ fn header_has_token(value: &str, token: &str) -> bool {
         .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
-/// Validate RFC 6455 + RFC 7395 WebSocket upgrade request headers.
+/// Validate RFC 6455 + RFC 7395 / EXI WebSocket upgrade request headers.
 ///
 /// Returns `(accept_key, negotiated_protocol)` on success.
-/// `Sec-WebSocket-Protocol` is required to include `xmpp` when present, and
-/// if omitted we still accept the upgrade cleanly with `negotiated_protocol = None`
+/// `Sec-WebSocket-Protocol` accepts `xmpp-exi` and `xmpp` (honoring client
+/// preference order). When omitted, upgrades cleanly with `negotiated_protocol = None`
 /// (some CLI test clients omit it).
 pub fn validate_upgrade_headers(
     upgrade: Option<&str>,
@@ -58,10 +58,21 @@ pub fn validate_upgrade_headers(
     };
     let negotiated = match protocol {
         Some(p) if !p.trim().is_empty() => {
-            if header_has_token(p, "xmpp") {
-                Some("xmpp")
-            } else {
-                return Err((400, "Sec-WebSocket-Protocol must include xmpp"));
+            let mut chosen = None;
+            for part in p.split(',') {
+                let tok = part.trim();
+                if tok.eq_ignore_ascii_case("xmpp-exi") {
+                    chosen = Some("xmpp-exi");
+                    break;
+                }
+                if tok.eq_ignore_ascii_case("xmpp") {
+                    chosen = Some("xmpp");
+                    break;
+                }
+            }
+            match chosen {
+                Some(proto) => Some(proto),
+                None => return Err((400, "Sec-WebSocket-Protocol must include xmpp or xmpp-exi")),
             }
         }
         _ => None,
@@ -73,6 +84,7 @@ pub fn validate_upgrade_headers(
 #[derive(Debug, PartialEq, Eq)]
 pub enum WsEvent {
     Text(String),
+    Binary(Vec<u8>),
     Ping(Vec<u8>),
     Pong(Vec<u8>),
     Close(Option<u16>),
@@ -83,7 +95,7 @@ pub enum WsEvent {
 pub struct WsDecoder {
     buf: Vec<u8>,
     max_message_size: usize,
-    frag_active: bool,
+    frag_opcode: Option<u8>,
     frag_buf: Vec<u8>,
 }
 
@@ -98,7 +110,7 @@ impl WsDecoder {
         Self {
             buf: Vec::new(),
             max_message_size,
-            frag_active: false,
+            frag_opcode: None,
             frag_buf: Vec::new(),
         }
     }
@@ -209,29 +221,33 @@ impl WsDecoder {
         match opcode {
             // Continuation frame
             0x0 => {
-                if !self.frag_active {
+                let Some(orig_op) = self.frag_opcode else {
                     return Some(WsEvent::ProtocolError("unexpected continuation frame"));
-                }
+                };
                 if self.frag_buf.len() + payload.len() > self.max_message_size {
-                    self.frag_active = false;
+                    self.frag_opcode = None;
                     self.frag_buf.clear();
                     return Some(WsEvent::ProtocolError("message exceeds max size"));
                 }
                 self.frag_buf.extend_from_slice(&payload);
                 if fin {
-                    self.frag_active = false;
+                    self.frag_opcode = None;
                     let msg = std::mem::take(&mut self.frag_buf);
-                    match String::from_utf8(msg) {
-                        Ok(s) => Some(WsEvent::Text(s)),
-                        Err(_) => Some(WsEvent::ProtocolError("invalid UTF-8 in text frame")),
+                    if orig_op == 0x2 {
+                        Some(WsEvent::Binary(msg))
+                    } else {
+                        match String::from_utf8(msg) {
+                            Ok(s) => Some(WsEvent::Text(s)),
+                            Err(_) => Some(WsEvent::ProtocolError("invalid UTF-8 in text frame")),
+                        }
                     }
                 } else {
                     self.next_event()
                 }
             }
-            // Text frame (RFC 7395 uses UTF-8 text frames)
+            // Text frame (RFC 7395 UTF-8 XML)
             0x1 => {
-                if self.frag_active {
+                if self.frag_opcode.is_some() {
                     return Some(WsEvent::ProtocolError(
                         "new data frame during fragmented message",
                     ));
@@ -242,13 +258,26 @@ impl WsDecoder {
                         Err(_) => Some(WsEvent::ProtocolError("invalid UTF-8 in text frame")),
                     }
                 } else {
-                    self.frag_active = true;
+                    self.frag_opcode = Some(0x1);
                     self.frag_buf = payload;
                     self.next_event()
                 }
             }
-            // Binary frame — not permitted by RFC 7395
-            0x2 => Some(WsEvent::ProtocolError("binary frames not supported")),
+            // Binary frame (EXI-encoded XMPP document per WISHLIST.GOAT.md / XEP-0322)
+            0x2 => {
+                if self.frag_opcode.is_some() {
+                    return Some(WsEvent::ProtocolError(
+                        "new data frame during fragmented message",
+                    ));
+                }
+                if fin {
+                    Some(WsEvent::Binary(payload))
+                } else {
+                    self.frag_opcode = Some(0x2);
+                    self.frag_buf = payload;
+                    self.next_event()
+                }
+            }
             // Close frame
             0x8 => {
                 let code = if payload.len() >= 2 {
@@ -287,6 +316,11 @@ fn encode_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
 /// Encode an unmasked server-to-client UTF-8 text frame.
 pub fn encode_text_frame(payload: &[u8]) -> Vec<u8> {
     encode_frame(0x1, payload)
+}
+
+/// Encode an unmasked server-to-client binary frame (e.g. EXI document).
+pub fn encode_binary_frame(payload: &[u8]) -> Vec<u8> {
+    encode_frame(0x2, payload)
 }
 
 /// Encode an unmasked server-to-client ping frame.
@@ -378,6 +412,44 @@ mod tests {
                 Some("xmpp")
             )
             .is_err()
+        );
+
+        let (_, proto_exi) = validate_upgrade_headers(
+            Some("websocket"),
+            Some("Upgrade"),
+            Some("13"),
+            Some("dGhlIHNhbXBsZSBub25jZQ=="),
+            Some("xmpp-exi, xmpp"),
+        )
+        .unwrap();
+        assert_eq!(proto_exi, Some("xmpp-exi"));
+    }
+
+    #[test]
+    fn masked_and_fragmented_binary_frames() {
+        let mut dec = WsDecoder::default();
+        let mask = [0x12, 0x34, 0x56, 0x78];
+
+        let p1 = [0x80u8, 0x01, 0x02];
+        let mut f1 = vec![0x02, 0x80 | (p1.len() as u8)];
+        f1.extend_from_slice(&mask);
+        for (i, &b) in p1.iter().enumerate() {
+            f1.push(b ^ mask[i & 3]);
+        }
+
+        let p2 = [0x03u8, 0xFF];
+        let mut f2 = vec![0x80, 0x80 | (p2.len() as u8)];
+        f2.extend_from_slice(&mask);
+        for (i, &b) in p2.iter().enumerate() {
+            f2.push(b ^ mask[i & 3]);
+        }
+
+        dec.feed(&f1);
+        assert_eq!(dec.next_event(), None);
+        dec.feed(&f2);
+        assert_eq!(
+            dec.next_event(),
+            Some(WsEvent::Binary(vec![0x80, 0x01, 0x02, 0x03, 0xFF]))
         );
     }
 }

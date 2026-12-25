@@ -15,10 +15,13 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use exi::dom::Document;
+use exi::grammar::GrammarSet;
+use exi::header::{Sniff, sniff};
 use exi::strings::{GlobalConfig, GlobalStrings};
 use mod_xmpp::bridge::{AccordanceBridge, SessionHandle};
 use mod_xmpp::protocol::{
-    DEFAULT_MAX_FRAME_SIZE, FRAMING_NS, INTEREST_NS, WireEncoding, read_frame, write_frame,
+    DEFAULT_MAX_FRAME_SIZE, FRAMING_NS, INTEREST_NS, WireEncoding, encode_stanza_xml_bytes,
+    read_frame, write_frame,
 };
 use mod_xmpp::session::{AuthMode, XmppSession};
 use mod_xmpp::ws::{WsDecoder, WsEvent, validate_upgrade_headers};
@@ -397,6 +400,248 @@ fn malformed_xml_emits_stream_error_before_close() {
     unsafe {
         libc::close(rfd);
         libc::close(wfd);
+    }
+    let _ = std::fs::remove_file(&sock);
+}
+
+fn masked_ws_binary(payload: &[u8]) -> Vec<u8> {
+    let mask = [0xDE, 0xAD, 0xBE, 0xEF];
+    let mut out = Vec::with_capacity(14 + payload.len());
+    out.push(0x82);
+    let len = payload.len();
+    if len <= 125 {
+        out.push(0x80 | (len as u8));
+    } else if len <= 65535 {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        out.push(b ^ mask[i & 3]);
+    }
+    out
+}
+
+fn decode_exi_to_xml(bytes: &[u8]) -> String {
+    assert!(
+        matches!(sniff(bytes), Sniff::Exi { .. }),
+        "expected EXI header, got {bytes:?}"
+    );
+    let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+    let set = GrammarSet::schemaless();
+    let grammars = set.attach(&strings).unwrap();
+    let doc = Document::parse_wire(&strings, bytes, &grammars).unwrap();
+    doc.to_xml().unwrap()
+}
+
+fn send_ws_exi(
+    decoder: &mut WsDecoder,
+    session: &mut XmppSession,
+    xml: &str,
+) -> (Vec<String>, bool) {
+    let exi_bytes = encode_stanza_xml_bytes(xml.as_bytes(), WireEncoding::Exi).unwrap();
+    let frame = masked_ws_binary(&exi_bytes);
+    decoder.feed(&frame);
+    let Some(WsEvent::Binary(decoded)) = decoder.next_event() else {
+        panic!("expected decoded WebSocket binary frame");
+    };
+    let out = session.handle_frame(&decoded, true);
+    let replies = out
+        .replies
+        .into_iter()
+        .map(|b| decode_exi_to_xml(&b))
+        .collect();
+    (replies, out.close)
+}
+
+#[test]
+fn ws_exi_binary_client_and_xml_client_interoperate() {
+    let (_, proto) = validate_upgrade_headers(
+        Some("websocket"),
+        Some("Upgrade"),
+        Some("13"),
+        Some("dGhlIHNhbXBsZSBub25jZQ=="),
+        Some("xmpp-exi, xmpp"),
+    )
+    .unwrap();
+    assert_eq!(proto, Some("xmpp-exi"));
+
+    let sock = temp_sock_path("exi_xml");
+    let _ = std::fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let _jh = thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+                let mut routes: Vec<(String, std::os::unix::net::UnixStream)> = Vec::new();
+                while let Ok(Some(frame)) = read_frame(&mut stream, DEFAULT_MAX_FRAME_SIZE) {
+                    let doc = Document::parse_xml(&strings, &frame).unwrap();
+                    let root = doc.root().unwrap();
+                    let name = doc.name(root).unwrap();
+                    let local = name.local_name();
+                    let uri = name.uri();
+                    if local == "open" && uri == FRAMING_NS {
+                        let reply = format!(
+                            r#"<open xmlns="{FRAMING_NS}" to="swarm.im" from="swarm.im" version="1.0" mode="peer" encoding="xml"/>"#
+                        );
+                        write_frame(&mut writer, reply.as_bytes()).unwrap();
+                    } else if local == "interests" && uri == INTEREST_NS {
+                        let id = doc.attribute_str(root, "id").unwrap_or("");
+                        for child in doc.children(root) {
+                            if doc.kind(child) == exi::dom::NodeKind::Element
+                                && let Some(to) = doc.attribute_str(child, "to")
+                            {
+                                routes.push((to.to_owned(), writer.try_clone().unwrap()));
+                            }
+                        }
+                        if !id.is_empty() {
+                            let ack =
+                                format!(r#"<interests-ack xmlns="{INTEREST_NS}" id="{id}"/>"#);
+                            write_frame(&mut writer, ack.as_bytes()).unwrap();
+                        }
+                    } else if local == "message" {
+                        let to = doc.attribute_str(root, "to").unwrap_or("");
+                        let xml = doc.to_xml().unwrap();
+                        for (rt, s) in &mut routes {
+                            if rt == to {
+                                let _ = write_frame(s, xml.as_bytes());
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let bridge = AccordanceBridge::start(sock.clone(), "swarm.im".to_owned(), WireEncoding::Xml);
+    assert!(bridge.wait_connected(Duration::from_secs(2)));
+
+    let (gr, gw) = create_pipe();
+    let (sr, sw) = create_pipe();
+    let (gh, gq) = SessionHandle::new(gw);
+    let (sh, sq) = SessionHandle::new(sw);
+
+    let mut gdec = WsDecoder::default();
+    let mut sdec = WsDecoder::default();
+    let mut gprint = XmppSession::new("swarm.im".into(), AuthMode::Permissive, bridge.clone(), gh)
+        .with_client_encoding(WireEncoding::Exi);
+    let mut gslicer = XmppSession::new("swarm.im".into(), AuthMode::Permissive, bridge, sh);
+
+    // Bind EXI client (gprint) via binary frames.
+    let (open_r, _) = send_ws_exi(
+        &mut gdec,
+        &mut gprint,
+        r#"<open xmlns="urn:ietf:params:xml:ns:xmpp-framing" to="swarm.im" version="1.0"/>"#,
+    );
+    assert!(open_r[0].contains("swarm.im"));
+    assert!(open_r[1].contains("urn:ietf:params:xml:ns:xmpp-sasl"));
+
+    let plain_g = BASE64.encode("\0gprint\0pw");
+    let (auth_r, _) = send_ws_exi(
+        &mut gdec,
+        &mut gprint,
+        &format!(
+            r#"<auth xmlns="urn:ietf:params:xml:ns:xmpp-sasl" mechanism="PLAIN">{plain_g}</auth>"#
+        ),
+    );
+    assert!(auth_r[0].contains("<success"));
+
+    send_ws_exi(
+        &mut gdec,
+        &mut gprint,
+        r#"<open xmlns="urn:ietf:params:xml:ns:xmpp-framing" to="swarm.im" version="1.0"/>"#,
+    );
+    let (bind_r, _) = send_ws_exi(
+        &mut gdec,
+        &mut gprint,
+        r#"<iq type="set" id="b1"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind"><resource>c6</resource></bind></iq>"#,
+    );
+    let g_jid = gprint.bound_full_jid().unwrap().to_owned();
+    assert!(g_jid.starts_with("gprint@swarm.im/c6-"));
+    assert!(bind_r[0].contains(&g_jid));
+
+    // Bind XML client (gslicer) via text frames.
+    send_ws(
+        &mut sdec,
+        &mut gslicer,
+        r#"<open xmlns="urn:ietf:params:xml:ns:xmpp-framing" to="swarm.im" version="1.0"/>"#,
+    );
+    let plain_s = BASE64.encode("\0gslicer\0pw");
+    send_ws(
+        &mut sdec,
+        &mut gslicer,
+        &format!(
+            r#"<auth xmlns="urn:ietf:params:xml:ns:xmpp-sasl" mechanism="PLAIN">{plain_s}</auth>"#
+        ),
+    );
+    send_ws(
+        &mut sdec,
+        &mut gslicer,
+        r#"<open xmlns="urn:ietf:params:xml:ns:xmpp-framing" to="swarm.im" version="1.0"/>"#,
+    );
+    send_ws(
+        &mut sdec,
+        &mut gslicer,
+        r#"<iq type="set" id="b1"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind"><resource>web</resource></bind></iq>"#,
+    );
+    let s_jid = gslicer.bound_full_jid().unwrap().to_owned();
+
+    // EXI -> XML message
+    send_ws_exi(
+        &mut gdec,
+        &mut gprint,
+        r#"<message to="gslicer@swarm.im" type="chat"><body>print done</body></message>"#,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut got_xml = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(m) = sq.lock().unwrap().pop_front() {
+            got_xml = Some(String::from_utf8(m).unwrap());
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let msg_xml = got_xml.expect("gslicer should receive XML message from EXI gprint");
+    assert!(msg_xml.contains("print done"));
+    assert!(msg_xml.contains(&format!(r#"from="{g_jid}""#)));
+
+    // XML -> EXI message
+    send_ws(
+        &mut sdec,
+        &mut gslicer,
+        r#"<message to="gprint@swarm.im" type="chat"><body>start job</body></message>"#,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut got_raw = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(m) = gq.lock().unwrap().pop_front() {
+            got_raw = Some(m);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let raw_for_g = got_raw.expect("gprint should receive message from XML gslicer");
+    let (exi_payload, is_binary) = gprint.encode_outbound_for_client(&raw_for_g).unwrap();
+    assert!(is_binary);
+    let decoded_for_g = decode_exi_to_xml(&exi_payload);
+    assert!(decoded_for_g.contains("start job"));
+    assert!(decoded_for_g.contains(&format!(r#"from="{s_jid}""#)));
+
+    gprint.unbind_if_bound();
+    gslicer.unbind_if_bound();
+    unsafe {
+        libc::close(gr);
+        libc::close(gw);
+        libc::close(sr);
+        libc::close(sw);
     }
     let _ = std::fs::remove_file(&sock);
 }

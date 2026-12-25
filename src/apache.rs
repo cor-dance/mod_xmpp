@@ -11,8 +11,8 @@ use crate::bridge::{SessionHandle, get_or_connect};
 use crate::protocol::WireEncoding;
 use crate::session::{AuthMode, XmppSession};
 use crate::ws::{
-    WsDecoder, WsEvent, encode_close_frame, encode_ping_frame, encode_pong_frame,
-    encode_text_frame, validate_upgrade_headers,
+    WsDecoder, WsEvent, encode_binary_frame, encode_close_frame, encode_ping_frame,
+    encode_pong_frame, encode_text_frame, validate_upgrade_headers,
 };
 
 const OK: c_int = 0;
@@ -230,7 +230,13 @@ pub unsafe extern "C" fn mod_xmpp_handle_request(
 
     let bridge = get_or_connect(socket_path, domain.clone(), enc);
     let wake_handle = handle.clone();
-    let mut session = XmppSession::new(domain, auth, bridge, handle);
+    let initial_client_enc = if negotiated_proto == Some("xmpp-exi") {
+        WireEncoding::Exi
+    } else {
+        WireEncoding::Xml
+    };
+    let mut session =
+        XmppSession::new(domain, auth, bridge, handle).with_client_encoding(initial_client_enc);
     let mut decoder = WsDecoder::default();
     let mut read_buf = vec![0u8; READ_BUF_SIZE];
     let mut had_error = false;
@@ -259,9 +265,33 @@ pub unsafe extern "C" fn mod_xmpp_handle_request(
                 while let Some(ev) = decoder.next_event() {
                     match ev {
                         WsEvent::Text(text) => {
-                            let res = session.handle_text(&text);
+                            let res = session.handle_frame(text.as_bytes(), false);
+                            let is_exi = session.client_encoding() == WireEncoding::Exi;
                             for reply in res.replies {
-                                let frame = encode_text_frame(&reply);
+                                let frame = if is_exi {
+                                    encode_binary_frame(&reply)
+                                } else {
+                                    encode_text_frame(&reply)
+                                };
+                                if !write_frame(&frame) {
+                                    had_error = true;
+                                    break 'session;
+                                }
+                            }
+                            if res.close {
+                                let _ = write_frame(&encode_close_frame(1000));
+                                break 'session;
+                            }
+                        }
+                        WsEvent::Binary(bytes) => {
+                            let res = session.handle_frame(&bytes, true);
+                            let is_exi = session.client_encoding() == WireEncoding::Exi;
+                            for reply in res.replies {
+                                let frame = if is_exi {
+                                    encode_binary_frame(&reply)
+                                } else {
+                                    encode_text_frame(&reply)
+                                };
                                 if !write_frame(&frame) {
                                     had_error = true;
                                     break 'session;
@@ -319,7 +349,15 @@ pub unsafe extern "C" fn mod_xmpp_handle_request(
             let Some(xml) = next_msg else {
                 break;
             };
-            let frame = encode_text_frame(&xml);
+            let (payload, is_binary) = match session.encode_outbound_for_client(&xml) {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+            let frame = if is_binary {
+                encode_binary_frame(&payload)
+            } else {
+                encode_text_frame(&payload)
+            };
             if !write_frame(&frame) {
                 had_error = true;
                 break 'session;

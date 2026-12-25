@@ -10,10 +10,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use exi::dom::{Document, NodeId};
+use exi::grammar::GrammarSet;
+use exi::header::{Sniff, sniff};
 use exi::strings::{GlobalConfig, GlobalStrings};
 
 use crate::bridge::{AccordanceBridge, SessionHandle};
-use crate::protocol::{FRAMING_NS, ensure_jabber_client_ns};
+use crate::protocol::{FRAMING_NS, WireEncoding, encode_doc, ensure_jabber_client_ns};
 
 const STREAMS_NS: &str = "http://etherx.jabber.org/streams";
 const STREAMS_ERR_NS: &str = "urn:ietf:params:xml:ns:xmpp-streams";
@@ -89,13 +91,14 @@ pub struct SessionOutput {
 struct SessionCore {
     domain: String,
     auth_mode: AuthMode,
+    client_encoding: WireEncoding,
     bridge: Arc<AccordanceBridge>,
     handle: SessionHandle,
     sid: String,
     state: State,
 }
 
-/// Single-threaded RFC 7395 client session owning its `exi::strings::GlobalStrings`.
+/// Single-threaded RFC 7395 / EXI client session owning its `exi::strings::GlobalStrings`.
 pub struct XmppSession {
     strings: GlobalStrings,
     core: SessionCore,
@@ -114,11 +117,37 @@ impl XmppSession {
             core: SessionCore {
                 domain: domain.trim_end_matches('.').to_lowercase(),
                 auth_mode,
+                client_encoding: WireEncoding::Xml,
                 bridge,
                 handle,
                 sid: String::new(),
                 state: State::Initial,
             },
+        }
+    }
+
+    /// Set the initial client-facing wire encoding (e.g. `Exi` for `Sec-WebSocket-Protocol: xmpp-exi`).
+    pub fn with_client_encoding(mut self, encoding: WireEncoding) -> Self {
+        self.core.client_encoding = encoding;
+        self
+    }
+
+    /// Active client-facing wire encoding (`Xml` for text frames, `Exi` for binary frames).
+    pub fn client_encoding(&self) -> WireEncoding {
+        self.core.client_encoding
+    }
+
+    /// Encode an outbound XML stanza from `accordance` for delivery to this client.
+    ///
+    /// Returns `(payload_bytes, is_binary)`.
+    pub fn encode_outbound_for_client(&self, xml: &[u8]) -> Result<(Vec<u8>, bool), exi::Error> {
+        match self.core.client_encoding {
+            WireEncoding::Xml => Ok((xml.to_vec(), false)),
+            WireEncoding::Exi => {
+                let doc = Document::parse_xml(&self.strings, xml)?;
+                let exi = encode_doc(&doc, WireEncoding::Exi)?;
+                Ok((exi, true))
+            }
         }
     }
 
@@ -131,6 +160,11 @@ impl XmppSession {
 
     /// Process a single UTF-8 XML document from a WebSocket text frame.
     pub fn handle_text(&mut self, text: &str) -> SessionOutput {
+        self.handle_frame(text.as_bytes(), false)
+    }
+
+    /// Process a single XML or EXI document from a WebSocket text or binary frame.
+    pub fn handle_frame(&mut self, bytes: &[u8], is_binary: bool) -> SessionOutput {
         let mut out = SessionOutput {
             replies: Vec::new(),
             close: false,
@@ -140,7 +174,19 @@ impl XmppSession {
             return out;
         }
 
-        let mut doc = match Document::parse_xml(&self.strings, text.as_bytes()) {
+        if is_binary || matches!(sniff(bytes), Sniff::Exi { .. }) {
+            self.core.client_encoding = WireEncoding::Exi;
+        }
+
+        let set = GrammarSet::schemaless();
+        let Ok(grammars) = set.attach(&self.strings) else {
+            out.close = true;
+            self.core.unbind_if_bound();
+            self.core.state = State::Closed;
+            return out;
+        };
+
+        let mut doc = match Document::parse_wire(&self.strings, bytes, &grammars) {
             Ok(d) => d,
             Err(_) => {
                 out.replies.push(
@@ -153,6 +199,7 @@ impl XmppSession {
                 out.close = true;
                 self.core.unbind_if_bound();
                 self.core.state = State::Closed;
+                self.transcode_replies(&mut out);
                 return out;
             }
         };
@@ -167,7 +214,13 @@ impl XmppSession {
         let local = name.local_name().to_owned();
 
         if local == "open" && uri == FRAMING_NS {
+            if let Some(enc_attr) = doc.attribute_str(root, "encoding")
+                && enc_attr.eq_ignore_ascii_case("exi")
+            {
+                self.core.client_encoding = WireEncoding::Exi;
+            }
             self.core.handle_open(&mut out);
+            self.transcode_replies(&mut out);
             return out;
         }
         if local == "close" && uri == FRAMING_NS {
@@ -175,23 +228,40 @@ impl XmppSession {
             out.close = true;
             self.core.unbind_if_bound();
             self.core.state = State::Closed;
+            self.transcode_replies(&mut out);
             return out;
         }
         if local == "auth" && uri == SASL_NS {
             self.core.handle_auth(&self.strings, &doc, root, &mut out);
+            self.transcode_replies(&mut out);
             return out;
         }
         if local == "response" && uri == SASL_NS {
             self.core
                 .handle_sasl_response(&self.strings, &doc, root, &mut out);
+            self.transcode_replies(&mut out);
             return out;
         }
 
         if matches!(local.as_str(), "iq" | "message" | "presence") {
             self.core.handle_stanza(&mut doc, root, &local, &mut out);
+            self.transcode_replies(&mut out);
         }
 
         out
+    }
+
+    fn transcode_replies(&self, out: &mut SessionOutput) {
+        if self.core.client_encoding != WireEncoding::Exi {
+            return;
+        }
+        for reply in &mut out.replies {
+            if let Ok(doc) = Document::parse_xml(&self.strings, reply)
+                && let Ok(exi) = encode_doc(&doc, WireEncoding::Exi)
+            {
+                *reply = exi;
+            }
+        }
     }
 
     /// Must be called when the WebSocket closes or errors so `accordance` drops the route.
