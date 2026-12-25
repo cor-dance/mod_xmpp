@@ -1,0 +1,21 @@
+[package]
+name = "mod_xmpp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+license = "AGPL-3.0-or-later"
+description = "Apache httpd 2.4 module for XMPP over WebSockets (RFC 6455 / RFC 7395) over APR bucket brigades and exi"
+
+[lib]
+name = "mod_xmpp"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+apache = []
+
+[dependencies]
+exi = { version = "0.4.0", features = ["dom", "xml", "bit-packed", "header-options"] }
+sha1 = "0.10"
+base64 = "0.22"
+libc = "0.2"

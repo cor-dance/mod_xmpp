@@ -1,0 +1,411 @@
+// Copyright (C) 2026 Arc Riley
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! RFC 7395 XMPP-over-WebSocket C2S session state machine backed by `exi::dom::Document`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use exi::dom::{Document, NodeId};
+use exi::strings::{GlobalConfig, GlobalStrings};
+
+use crate::bridge::{AccordanceBridge, SessionHandle};
+use crate::protocol::{FRAMING_NS, ensure_jabber_client_ns};
+
+const STREAMS_NS: &str = "http://etherx.jabber.org/streams";
+const SASL_NS: &str = "urn:ietf:params:xml:ns:xmpp-sasl";
+const BIND_NS: &str = "urn:ietf:params:xml:ns:xmpp-bind";
+const SESSION_NS: &str = "urn:ietf:params:xml:ns:xmpp-session";
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_tag(prefix: &str) -> String {
+    let n = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    format!("{prefix}-{pid:x}-{n:x}-{:06x}", t & 0xFFFFFF)
+}
+
+/// Configured authentication mode for client SASL handshakes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthMode {
+    /// Accepts any valid SASL PLAIN username (non-empty) and ANONYMOUS (dogfood/testing).
+    Permissive,
+    /// Accepts ANONYMOUS only.
+    Anonymous,
+    /// Reserved for delegating SASL PLAIN to an auth microservice via internal `<iq/>`.
+    Iq { auth_jid: String },
+}
+
+impl AuthMode {
+    pub fn parse(mode: &str, auth_jid: &str) -> Self {
+        match mode.to_ascii_lowercase().as_str() {
+            "permissive" => Self::Permissive,
+            "anonymous" => Self::Anonymous,
+            "iq" if !auth_jid.trim().is_empty() => Self::Iq {
+                auth_jid: auth_jid.trim().to_owned(),
+            },
+            _ => Self::Anonymous,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum State {
+    Initial,
+    PreAuth,
+    Authenticated { local: String },
+    PostAuthOpen { local: String },
+    Bound { bare: String, full: String },
+    Closed,
+}
+
+/// Outcome of handling one complete RFC 7395 WebSocket text message.
+pub struct SessionOutput {
+    pub replies: Vec<Vec<u8>>,
+    pub close: bool,
+}
+
+struct SessionCore {
+    domain: String,
+    auth_mode: AuthMode,
+    bridge: Arc<AccordanceBridge>,
+    handle: SessionHandle,
+    state: State,
+}
+
+/// Single-threaded RFC 7395 client session owning its `exi::strings::GlobalStrings`.
+pub struct XmppSession {
+    strings: GlobalStrings,
+    core: SessionCore,
+}
+
+impl XmppSession {
+    pub fn new(
+        domain: String,
+        auth_mode: AuthMode,
+        bridge: Arc<AccordanceBridge>,
+        handle: SessionHandle,
+    ) -> Self {
+        let strings = GlobalStrings::new(GlobalConfig::new()).expect("GlobalStrings");
+        Self {
+            strings,
+            core: SessionCore {
+                domain: domain.trim_end_matches('.').to_lowercase(),
+                auth_mode,
+                bridge,
+                handle,
+                state: State::Initial,
+            },
+        }
+    }
+
+    pub fn bound_full_jid(&self) -> Option<&str> {
+        match &self.core.state {
+            State::Bound { full, .. } => Some(full.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Process a single UTF-8 XML document from a WebSocket text frame.
+    pub fn handle_text(&mut self, text: &str) -> SessionOutput {
+        let mut out = SessionOutput {
+            replies: Vec::new(),
+            close: false,
+        };
+        if matches!(self.core.state, State::Closed) {
+            out.close = true;
+            return out;
+        }
+
+        let mut doc = match Document::parse_xml(&self.strings, text.as_bytes()) {
+            Ok(d) => d,
+            Err(_) => {
+                out.replies.push(close_xml().into_bytes());
+                out.close = true;
+                self.core.unbind_if_bound();
+                self.core.state = State::Closed;
+                return out;
+            }
+        };
+
+        let Some(root) = doc.root() else {
+            return out;
+        };
+        let Some(name) = doc.name(root) else {
+            return out;
+        };
+        let uri = name.uri().to_owned();
+        let local = name.local_name().to_owned();
+
+        if local == "open" && uri == FRAMING_NS {
+            self.core.handle_open(&mut out);
+            return out;
+        }
+        if local == "close" && uri == FRAMING_NS {
+            out.replies.push(close_xml().into_bytes());
+            out.close = true;
+            self.core.unbind_if_bound();
+            self.core.state = State::Closed;
+            return out;
+        }
+        if local == "auth" && uri == SASL_NS {
+            self.core.handle_auth(&doc, root, &mut out);
+            return out;
+        }
+
+        if matches!(local.as_str(), "iq" | "message" | "presence") {
+            self.core.handle_stanza(&mut doc, root, &local, &mut out);
+        }
+
+        out
+    }
+
+    /// Must be called when the WebSocket closes or errors so `accordance` drops the route.
+    pub fn unbind_if_bound(&mut self) {
+        self.core.unbind_if_bound();
+    }
+}
+
+impl SessionCore {
+    fn unbind_if_bound(&mut self) {
+        if let State::Bound { bare, full } = &self.state {
+            self.bridge.unbind_session(full, bare);
+            self.state = State::Closed;
+        }
+    }
+
+    fn handle_open(&mut self, out: &mut SessionOutput) {
+        let sid = unique_tag("s");
+        out.replies.push(
+            format!(
+                r#"<open xmlns="{FRAMING_NS}" id="{sid}" from="{}" version="1.0" xml:lang="en"/>"#,
+                xml_escape(&self.domain)
+            )
+            .into_bytes(),
+        );
+
+        match self.state.clone() {
+            State::Initial | State::PreAuth => {
+                let mechs = match self.auth_mode {
+                    AuthMode::Anonymous => "<mechanism>ANONYMOUS</mechanism>",
+                    AuthMode::Permissive => {
+                        "<mechanism>PLAIN</mechanism><mechanism>ANONYMOUS</mechanism>"
+                    }
+                    AuthMode::Iq { .. } => "<mechanism>PLAIN</mechanism>",
+                };
+                out.replies.push(
+                    format!(
+                        r#"<stream:features xmlns:stream="{STREAMS_NS}"><mechanisms xmlns="{SASL_NS}">{mechs}</mechanisms></stream:features>"#
+                    )
+                    .into_bytes(),
+                );
+                self.state = State::PreAuth;
+            }
+            State::Authenticated { local } | State::PostAuthOpen { local } => {
+                out.replies.push(
+                    format!(
+                        r#"<stream:features xmlns:stream="{STREAMS_NS}"><bind xmlns="{BIND_NS}"/></stream:features>"#
+                    )
+                    .into_bytes(),
+                );
+                self.state = State::PostAuthOpen { local };
+            }
+            State::Bound { .. } | State::Closed => {}
+        }
+    }
+
+    fn handle_auth(&mut self, doc: &Document<'_>, root: NodeId, out: &mut SessionOutput) {
+        if !matches!(self.state, State::PreAuth) {
+            out.replies.push(
+                format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#).into_bytes(),
+            );
+            return;
+        }
+        let mech = doc
+            .attribute_str(root, "mechanism")
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let body = doc.content(root);
+
+        let auth_result: Option<String> = match (mech.as_str(), &self.auth_mode) {
+            ("ANONYMOUS", AuthMode::Permissive | AuthMode::Anonymous) => Some(unique_tag("anon")),
+            ("PLAIN", AuthMode::Permissive) => parse_sasl_plain_local(body.trim()),
+            ("PLAIN", AuthMode::Iq { .. }) => {
+                // Auth microservice IQ delegation placeholder: reject until wired.
+                None
+            }
+            _ => None,
+        };
+
+        match auth_result {
+            Some(local) => {
+                self.state = State::Authenticated { local };
+                out.replies
+                    .push(format!(r#"<success xmlns="{SASL_NS}"/>"#).into_bytes());
+            }
+            None => {
+                out.replies.push(
+                    format!(r#"<failure xmlns="{SASL_NS}"><not-authorized/></failure>"#)
+                        .into_bytes(),
+                );
+            }
+        }
+    }
+
+    fn handle_stanza(
+        &mut self,
+        doc: &mut Document<'_>,
+        root: NodeId,
+        kind: &str,
+        out: &mut SessionOutput,
+    ) {
+        // Pre-bind resource binding (RFC 6120 §7)
+        if let State::PostAuthOpen { local } = self.state.clone() {
+            if kind == "iq"
+                && doc.attribute_str(root, "type") == Some("set")
+                && let Some(bind_el) = doc.first_element_child(root)
+                && doc
+                    .name(bind_el)
+                    .is_some_and(|n| n.local_name() == "bind" && n.uri() == BIND_NS)
+            {
+                let req_id = doc.attribute_str(root, "id").unwrap_or("bind").to_owned();
+                let req_res = doc
+                    .first_element_child(bind_el)
+                    .filter(|&c| doc.name(c).is_some_and(|n| n.local_name() == "resource"))
+                    .map(|c| doc.content(c).trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                // PLAN.md §3.3 v1 conflict policy: generate/suffix unique resources.
+                let resource = match req_res {
+                    Some(r) => unique_tag(&sanitize_resource(&r)),
+                    None => unique_tag("ws"),
+                };
+                let bare = format!("{local}@{}", self.domain);
+                let full = format!("{bare}/{resource}");
+
+                match self.bridge.bind_session(&full, &bare, self.handle.clone()) {
+                    Ok(()) => {
+                        self.state = State::Bound {
+                            bare,
+                            full: full.clone(),
+                        };
+                        out.replies.push(
+                            format!(
+                                r#"<iq xmlns="jabber:client" type="result" id="{}"><bind xmlns="{BIND_NS}"><jid>{}</jid></bind></iq>"#,
+                                xml_escape(&req_id),
+                                xml_escape(&full)
+                            )
+                            .into_bytes(),
+                        );
+                    }
+                    Err(err) => {
+                        out.replies.push(
+                            format!(
+                                r#"<iq xmlns="jabber:client" type="error" id="{}"><error type="wait"><internal-server-error xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/><text xmlns="urn:ietf:params:xml:ns:xmpp-stanzas">{}</text></error></iq>"#,
+                                xml_escape(&req_id),
+                                xml_escape(&err)
+                            )
+                            .into_bytes(),
+                        );
+                    }
+                }
+                return;
+            }
+            return;
+        }
+
+        let State::Bound { bare, full } = self.state.clone() else {
+            return;
+        };
+
+        // Handle legacy RFC 3921 <session/> IQ locally so clients proceed cleanly.
+        if kind == "iq"
+            && doc.attribute_str(root, "type") == Some("set")
+            && let Some(child) = doc.first_element_child(root)
+            && doc
+                .name(child)
+                .is_some_and(|n| n.local_name() == "session" && n.uri() == SESSION_NS)
+        {
+            let id_attr = doc
+                .attribute_str(root, "id")
+                .map(|id| format!(r#" id="{}""#, xml_escape(id)))
+                .unwrap_or_default();
+            out.replies.push(
+                format!(r#"<iq xmlns="jabber:client" type="result"{id_attr}/>"#).into_bytes(),
+            );
+            return;
+        }
+
+        // PROTOCOL.md §7 outbound C2S normalization:
+        // 1. Always stamp authoritative `from`.
+        let _ = doc.set_attribute(root, "from", &full);
+
+        // 2. Omitted `to` normalization:
+        //    - <iq/> with no `to`: MUST stamp `to="<sender_bare_jid>"` (RFC 6121 §2.1.3).
+        //    - <presence/> (and broadcast <message/>): leave `to` omitted (RFC 6121 §4.6).
+        if kind == "iq" && doc.attribute_str(root, "to").is_none() {
+            let _ = doc.set_attribute(root, "to", &bare);
+        }
+
+        if let Ok(xml) = doc.to_xml() {
+            let normalized = ensure_jabber_client_ns(xml);
+            let _ = self.bridge.send_stanza(normalized.as_bytes());
+        }
+    }
+}
+
+fn parse_sasl_plain_local(b64: &str) -> Option<String> {
+    let decoded = BASE64.decode(b64).ok()?;
+    let mut parts = decoded.split(|&b| b == 0);
+    let _authzid = parts.next()?;
+    let authcid = parts.next()?;
+    let _passwd = parts.next()?;
+    let user = std::str::from_utf8(authcid).ok()?.trim();
+    if user.is_empty() {
+        return None;
+    }
+    let local = user.split_once('@').map(|(l, _)| l).unwrap_or(user);
+    if local.is_empty()
+        || local.contains('/')
+        || local.contains('@')
+        || local.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(local.to_lowercase())
+}
+
+fn sanitize_resource(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect();
+    if clean.is_empty() {
+        "ws".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn close_xml() -> String {
+    format!(r#"<close xmlns="{FRAMING_NS}"/>"#)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+impl Drop for XmppSession {
+    fn drop(&mut self) {
+        self.unbind_if_bound();
+    }
+}
