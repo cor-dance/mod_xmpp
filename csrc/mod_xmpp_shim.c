@@ -67,26 +67,41 @@ static void *merge_xmpp_server_cfg(apr_pool_t *p, void *basev, void *addv) {
     return cfg;
 }
 
+module AP_MODULE_DECLARE_DATA xmpp_module;
+
+static const char *set_server_string(cmd_parms *cmd, void *dummy, const char *arg) {
+    xmpp_server_cfg *cfg = ap_get_module_config(cmd->server->module_config, &xmpp_module);
+    if (!cfg) {
+        return "mod_xmpp: missing server configuration";
+    }
+    const char *err = ap_check_cmd_context(cmd, NOT_IN_DIR_LOC_FILE);
+    if (err) {
+        return err;
+    }
+    apr_size_t offset = (apr_size_t)(uintptr_t)cmd->info;
+    const char **slot = (const char **)((char *)cfg + offset);
+    *slot = arg;
+    return NULL;
+}
+
 static const command_rec xmpp_cmds[] = {
-    AP_INIT_TAKE1("XmppDomain", ap_set_string_slot,
+    AP_INIT_TAKE1("XmppDomain", set_server_string,
                   (void *)APR_OFFSETOF(xmpp_server_cfg, domain),
                   RSRC_CONF, "Primary XMPP domain served by mod_xmpp"),
-    AP_INIT_TAKE1("XmppRouterSocket", ap_set_string_slot,
+    AP_INIT_TAKE1("XmppRouterSocket", set_server_string,
                   (void *)APR_OFFSETOF(xmpp_server_cfg, router_socket),
                   RSRC_CONF, "Path to accordance AF_UNIX socket"),
-    AP_INIT_TAKE1("XmppEncoding", ap_set_string_slot,
+    AP_INIT_TAKE1("XmppEncoding", set_server_string,
                   (void *)APR_OFFSETOF(xmpp_server_cfg, encoding),
                   RSRC_CONF, "Wire encoding for accordance link (xml or exi)"),
-    AP_INIT_TAKE1("XmppAuthMode", ap_set_string_slot,
+    AP_INIT_TAKE1("XmppAuthMode", set_server_string,
                   (void *)APR_OFFSETOF(xmpp_server_cfg, auth_mode),
                   RSRC_CONF, "SASL auth mode (iq, permissive, or anonymous)"),
-    AP_INIT_TAKE1("XmppAuthService", ap_set_string_slot,
+    AP_INIT_TAKE1("XmppAuthService", set_server_string,
                   (void *)APR_OFFSETOF(xmpp_server_cfg, auth_jid),
                   RSRC_CONF, "JID of auth microservice for XmppAuthMode iq"),
     { NULL }
 };
-
-module AP_MODULE_DECLARE_DATA xmpp_module;
 
 static int xmpp_handler(request_rec *r) {
     if (!r->handler || strcmp(r->handler, "xmpp-websocket") != 0) {
